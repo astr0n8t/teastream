@@ -90,13 +90,22 @@ go build .
 | `-os-aliases`       | `TEASTREAM_OS_ALIASES`       | `true`    | add os/release aliases |
 | `-debug`            | `TEASTREAM_DEBUG`            | `false`   | debug logging |
 
-Or with Docker:
+Or with the container image (a static binary on
+`gcr.io/distroless/static-debian13:nonroot`, built for amd64 and arm64 by
+CI and published to `ghcr.io/astr0n8t/teastream`):
 
 ```bash
-docker build -t teastream .
 docker run -p 8443:8443 -e GITEA_URL=https://git.example.com \
-  -e GITEA_TOKEN=... -e TEASTREAM_OWNERS=infra teastream
+  -e GITEA_TOKEN=... -e TEASTREAM_OWNERS=infra ghcr.io/astr0n8t/teastream:main
 ```
+
+## CI
+
+`.github/workflows/build.yml` runs gofmt, `go vet` and the tests on every
+push and pull request, builds linux/amd64 and linux/arm64 binaries (uploaded
+as workflow artifacts), and builds the multi-arch image. The image is pushed
+to GHCR for pushes to `main` (`:main`, `:sha-…`) and `v*` tags (`:1.2.3`,
+`:1.2`); pull requests only build it.
 
 Incus expects simplestreams remotes on HTTPS with a certificate it trusts, so
 either pass a real certificate or put teastream behind a TLS-terminating
