@@ -5,7 +5,7 @@ package stream
 
 import (
 	"fmt"
-		"regexp"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
