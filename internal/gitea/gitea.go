@@ -161,6 +161,11 @@ func (c *Client) ListFiles(ctx context.Context, pkg Package) ([]PackageFile, err
 	return files, nil
 }
 
+// DownloadURL returns the URL of a generic package file.
+func (c *Client) DownloadURL(pkg Package, filename string) string {
+	return c.endpoint("api", "packages", pkg.Owner, "generic", pkg.Name, pkg.Version, filename)
+}
+
 // Download opens a generic package file for reading. The caller must close
 // the returned reader.
 func (c *Client) Download(ctx context.Context, pkg Package, filename string) (io.ReadCloser, error) {
@@ -168,7 +173,7 @@ func (c *Client) Download(ctx context.Context, pkg Package, filename string) (io
 		return nil, fmt.Errorf("unsupported package type %q (only generic packages can be downloaded)", pkg.Type)
 	}
 
-	resp, err := c.do(ctx, c.endpoint("api", "packages", pkg.Owner, "generic", pkg.Name, pkg.Version, filename))
+	resp, err := c.do(ctx, c.DownloadURL(pkg, filename))
 	if err != nil {
 		return nil, err
 	}

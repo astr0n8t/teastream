@@ -1,34 +1,46 @@
-// Package server keeps a local cache of images pulled from Gitea packages in
-// sync and serves it over HTTP as a simplestreams image server.
+// Package server publishes split Incus VM images stored as Gitea generic
+// packages through a simplestreams image server.
+//
+// Each image is three files in one package version:
+//
+//	[<prefix>]incus.tar.xz        metadata tarball (metadata.yaml, templates/)
+//	[<prefix>]disk-kvm.img        qcow2 root disk
+//	[<prefix>]fingerprint.sha256  sha256 of incus.tar.xz followed by disk-kvm.img
+//
+// Only the metadata tarball and the fingerprint are downloaded by the
+// server; image files are streamed from Gitea when Incus requests them.
 package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path"
-	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/astr0n8t/teastream/internal/gitea"
-	"github.com/astr0n8t/teastream/internal/imageproc"
+	"github.com/astr0n8t/teastream/internal/metadata"
 	"github.com/astr0n8t/teastream/internal/stream"
 )
 
-const infoFileName = "info.json"
+// File name suffixes making up an image.
+const (
+	MetaSuffix        = "incus.tar.xz"
+	RootSuffix        = "disk-kvm.img"
+	FingerprintSuffix = "fingerprint.sha256"
+)
+
+const maxFingerprintFile = 4096
 
 var sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
@@ -40,26 +52,32 @@ type Config struct {
 	// PackageFilter, when set, restricts which package names are used.
 	PackageFilter *regexp.Regexp
 
-	// FilePatterns are glob patterns (path.Match syntax) selecting which
-	// package files are images.
-	FilePatterns []string
-
-	CacheDir        string
 	RefreshInterval time.Duration
 
 	// RefreshSecret, when set, is required (as a bearer token or ?secret=)
 	// to trigger a refresh through POST /refresh.
 	RefreshSecret string
 
+	// Redirect makes file downloads redirect to Gitea instead of being
+	// proxied. Only works when the packages are publicly readable.
+	Redirect bool
+
 	StreamOptions stream.Options
 	Logger        *slog.Logger
+}
+
+// servedFile is a file Incus may download through this server.
+type servedFile struct {
+	pkg  gitea.Package
+	name string
+	size int64
 }
 
 type catalog struct {
 	index    []byte
 	products []byte
 	images   int
-	files    map[string]bool // "<sha>/<name>" that may be served
+	files    map[string]servedFile // keyed by sha256
 }
 
 // Server is a simplestreams server backed by Gitea packages.
@@ -69,52 +87,41 @@ type Server struct {
 
 	catalog atomic.Pointer[catalog]
 	trigger chan struct{}
+	syncMu  sync.Mutex
 
-	mu      sync.Mutex
-	results map[string]*imageproc.Result // keyed by source sha256
-	failed  map[string]error             // processing failures, not retried until restart
+	// Caches keyed by the sha256 Gitea reports for the source file, so
+	// that unchanged files are only downloaded once.
+	metaCache map[string]*metadata.Metadata
+	fpCache   map[string]string
 }
 
-// New prepares a Server and loads any previously processed images from the
-// cache directory.
+// New returns a Server with an empty catalog. Call Sync or Run to populate
+// it.
 func New(cfg Config) (*Server, error) {
+	if cfg.Gitea == nil {
+		return nil, errors.New("no gitea client configured")
+	}
+
+	if len(cfg.Owners) == 0 {
+		return nil, errors.New("no package owners configured")
+	}
+
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 
-	if len(cfg.FilePatterns) == 0 {
-		cfg.FilePatterns = []string{"*.tar.xz"}
-	}
-
-	for _, p := range cfg.FilePatterns {
-		_, err := path.Match(p, "")
-		if err != nil {
-			return nil, fmt.Errorf("invalid file pattern %q: %w", p, err)
-		}
-	}
-
-	for _, d := range []string{imagesDir(cfg.CacheDir), tmpDir(cfg.CacheDir)} {
-		err := os.MkdirAll(d, 0o755)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	s := &Server{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		trigger: make(chan struct{}, 1),
-		results: map[string]*imageproc.Result{},
-		failed:  map[string]error{},
+		cfg:       cfg,
+		log:       cfg.Logger,
+		trigger:   make(chan struct{}, 1),
+		metaCache: map[string]*metadata.Metadata{},
+		fpCache:   map[string]string{},
 	}
 
 	s.publish(nil)
 
 	return s, nil
 }
-
-func imagesDir(cache string) string { return filepath.Join(cache, "images") }
-func tmpDir(cache string) string    { return filepath.Join(cache, "tmp") }
 
 // Run syncs with Gitea immediately and then every RefreshInterval (or when
 // triggered) until ctx is cancelled.
@@ -129,7 +136,7 @@ func (s *Server) Run(ctx context.Context) {
 	for {
 		err := s.Sync(ctx)
 		if err != nil && ctx.Err() == nil {
-			s.log.Error("Sync failed", "err", err)
+			s.log.Error("Sync finished with errors", "err", err)
 		}
 
 		select {
@@ -149,30 +156,29 @@ func (s *Server) TriggerRefresh() {
 	}
 }
 
-type source struct {
-	pkg  gitea.Package
-	file gitea.PackageFile
-	sha  string
-}
+// Sync reads the package list from Gitea and publishes a new catalog.
+//
+// Problems with individual images are logged, returned joined together, and
+// cause that image to be left out; the rest are still published. If the
+// package list itself can't be read, the previous catalog is kept.
+func (s *Server) Sync(ctx context.Context) error {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 
-func (s *Server) matchesPattern(name string) bool {
-	for _, p := range s.cfg.FilePatterns {
-		ok, _ := path.Match(p, name)
-		if ok {
-			return true
-		}
-	}
+	start := time.Now()
 
-	return false
-}
+	var (
+		images []stream.Image
+		files  = map[string]servedFile{}
+		errs   []error
+		seenFP = map[string]bool{}
+		seenMD = map[string]bool{}
+	)
 
-// listSources returns every image file currently published in Gitea.
-func (s *Server) listSources(ctx context.Context) ([]source, error) {
-	var sources []source
 	for _, owner := range s.cfg.Owners {
 		pkgs, err := s.cfg.Gitea.ListPackages(ctx, owner, "generic")
 		if err != nil {
-			return nil, fmt.Errorf("listing packages of %q: %w", owner, err)
+			return fmt.Errorf("listing packages of %q: %w", owner, err)
 		}
 
 		for _, pkg := range pkgs {
@@ -184,233 +190,190 @@ func (s *Server) listSources(ctx context.Context) ([]source, error) {
 				continue
 			}
 
-			files, err := s.cfg.Gitea.ListFiles(ctx, pkg)
+			pkgFiles, err := s.cfg.Gitea.ListFiles(ctx, pkg)
 			if err != nil {
-				return nil, fmt.Errorf("listing files of %s/%s@%s: %w", owner, pkg.Name, pkg.Version, err)
+				return fmt.Errorf("listing files of %s/%s@%s: %w", owner, pkg.Name, pkg.Version, err)
 			}
 
-			for _, f := range files {
-				if !s.matchesPattern(f.Name) {
+			for _, set := range groupFiles(pkgFiles) {
+				img, err := s.buildImage(ctx, pkg, set)
+				if err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+
+					err = fmt.Errorf("%s/%s@%s: %s%s: %w", owner, pkg.Name, pkg.Version, set.prefix, MetaSuffix, err)
+					s.log.Warn("Skipping image", "err", err)
+					errs = append(errs, err)
 					continue
 				}
 
-				sha := strings.ToLower(f.SHA256)
-				if !sha256Re.MatchString(sha) {
-					s.log.Warn("Skipping file without a valid sha256", "owner", owner, "package", pkg.Name, "version", pkg.Version, "file", f.Name)
-					continue
-				}
+				seenMD[set.meta.SHA256] = true
+				seenFP[set.fingerprint.SHA256] = true
 
-				sources = append(sources, source{pkg: pkg, file: f, sha: sha})
+				files[img.Meta.SHA256] = servedFile{pkg: pkg, name: set.meta.Name, size: set.meta.Size}
+				files[img.Root.SHA256] = servedFile{pkg: pkg, name: set.root.Name, size: set.root.Size}
+				images = append(images, *img)
 			}
 		}
 	}
 
-	return sources, nil
-}
-
-// Sync pulls the package list from Gitea, processes new images and
-// publishes the resulting catalog.
-func (s *Server) Sync(ctx context.Context) error {
-	start := time.Now()
-
-	sources, err := s.listSources(ctx)
-	if err != nil {
-		return err
+	// Forget about files that are gone.
+	for k := range s.metaCache {
+		if !seenMD[k] {
+			delete(s.metaCache, k)
+		}
 	}
 
-	// Oldest first so that a long initial import publishes images in a
-	// sensible order.
-	sort.SliceStable(sources, func(i, j int) bool {
-		return sources[i].pkg.CreatedAt.Before(sources[j].pkg.CreatedAt)
-	})
-
-	wanted := map[string]bool{}
-	var errs []error
-	for _, src := range sources {
-		wanted[src.sha] = true
-
-		if s.result(src.sha) != nil {
-			continue
+	for k := range s.fpCache {
+		if !seenFP[k] {
+			delete(s.fpCache, k)
 		}
-
-		s.mu.Lock()
-		prevErr := s.failed[src.sha]
-		s.mu.Unlock()
-		if prevErr != nil {
-			continue
-		}
-
-		res, err := s.loadCached(src.sha)
-		if err != nil {
-			s.log.Info("Importing image", "owner", src.pkg.Owner, "package", src.pkg.Name, "version", src.pkg.Version, "file", src.file.Name, "size", src.file.Size)
-			t := time.Now()
-
-			res, err = s.importImage(ctx, src)
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-
-				s.log.Error("Failed to import image", "owner", src.pkg.Owner, "package", src.pkg.Name, "version", src.pkg.Version, "file", src.file.Name, "err", err)
-				errs = append(errs, err)
-				continue
-			}
-
-			s.log.Info("Imported image", "owner", src.pkg.Owner, "package", src.pkg.Name, "version", src.pkg.Version, "file", src.file.Name, "type", res.Type, "fingerprint", res.Fingerprint, "duration", time.Since(t).Round(time.Millisecond))
-		}
-
-		s.mu.Lock()
-		s.results[src.sha] = res
-		s.mu.Unlock()
-
-		// Make each image available as soon as it is ready.
-		s.publish(sources)
 	}
 
-	s.publish(sources)
-	s.gc(wanted)
+	errs = append(errs, s.publishImages(images, files)...)
 
 	s.log.Info("Sync complete", "images", s.catalog.Load().images, "duration", time.Since(start).Round(time.Millisecond))
 
 	return errors.Join(errs...)
 }
 
-func (s *Server) result(sha string) *imageproc.Result {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.results[sha]
+// fileSet is one image's files within a package version.
+type fileSet struct {
+	prefix      string
+	meta        gitea.PackageFile
+	root        gitea.PackageFile
+	fingerprint gitea.PackageFile
 }
 
-func (s *Server) loadCached(sha string) (*imageproc.Result, error) {
-	data, err := os.ReadFile(filepath.Join(imagesDir(s.cfg.CacheDir), sha, infoFileName))
-	if err != nil {
-		return nil, err
+// groupFiles finds complete images (metadata, disk and fingerprint sharing a
+// prefix) among a package version's files.
+func groupFiles(files []gitea.PackageFile) []fileSet {
+	byName := map[string]gitea.PackageFile{}
+	for _, f := range files {
+		byName[f.Name] = f
 	}
 
-	res := &imageproc.Result{}
-	err = json.Unmarshal(data, res)
-	if err != nil {
-		return nil, err
-	}
-
-	return res, nil
-}
-
-// importImage downloads a package file, verifies it and splits it into the
-// cache directory.
-func (s *Server) importImage(ctx context.Context, src source) (*imageproc.Result, error) {
-	work, err := os.MkdirTemp(tmpDir(s.cfg.CacheDir), src.sha+"-")
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() { _ = os.RemoveAll(work) }()
-
-	outDir := filepath.Join(work, "out")
-	err = os.Mkdir(outDir, 0o755)
-	if err != nil {
-		return nil, err
-	}
-
-	srcPath := filepath.Join(work, "source")
-	err = s.download(ctx, src, srcPath)
-	if err != nil {
-		return nil, err
-	}
-
-	res, err := imageproc.Process(ctx, srcPath, outDir)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.mu.Lock()
-			s.failed[src.sha] = err
-			s.mu.Unlock()
+	var sets []fileSet
+	for _, f := range files {
+		prefix, ok := strings.CutSuffix(f.Name, MetaSuffix)
+		if !ok {
+			continue
 		}
 
-		return nil, fmt.Errorf("processing %s: %w", src.file.Name, err)
+		root, okRoot := byName[prefix+RootSuffix]
+		fp, okFP := byName[prefix+FingerprintSuffix]
+		if !okRoot || !okFP {
+			continue
+		}
+
+		sets = append(sets, fileSet{prefix: prefix, meta: f, root: root, fingerprint: fp})
 	}
 
-	data, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		return nil, err
-	}
+	sort.Slice(sets, func(i, j int) bool { return sets[i].prefix < sets[j].prefix })
 
-	err = os.WriteFile(filepath.Join(outDir, infoFileName), data, 0o644)
-	if err != nil {
-		return nil, err
-	}
-
-	final := filepath.Join(imagesDir(s.cfg.CacheDir), src.sha)
-	_ = os.RemoveAll(final)
-
-	err = os.Rename(outDir, final)
-	if err != nil {
-		return nil, err
-	}
-
-	return res, nil
+	return sets
 }
 
-func (s *Server) download(ctx context.Context, src source, dst string) error {
-	rc, err := s.cfg.Gitea.Download(ctx, src.pkg, src.file.Name)
+func (s *Server) buildImage(ctx context.Context, pkg gitea.Package, set fileSet) (*stream.Image, error) {
+	for _, f := range []gitea.PackageFile{set.meta, set.root, set.fingerprint} {
+		if !sha256Re.MatchString(strings.ToLower(f.SHA256)) {
+			return nil, fmt.Errorf("gitea reported no valid sha256 for %s", f.Name)
+		}
+	}
+
+	set.meta.SHA256 = strings.ToLower(set.meta.SHA256)
+	set.root.SHA256 = strings.ToLower(set.root.SHA256)
+	set.fingerprint.SHA256 = strings.ToLower(set.fingerprint.SHA256)
+
+	fp, ok := s.fpCache[set.fingerprint.SHA256]
+	if !ok {
+		data, err := s.fetchSmall(ctx, pkg, set.fingerprint, maxFingerprintFile)
+		if err != nil {
+			return nil, err
+		}
+
+		fp, err = parseFingerprint(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", set.fingerprint.Name, err)
+		}
+
+		s.fpCache[set.fingerprint.SHA256] = fp
+	}
+
+	md, ok := s.metaCache[set.meta.SHA256]
+	if !ok {
+		rc, err := s.cfg.Gitea.Download(ctx, pkg, set.meta.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		md, err = metadata.FromTarball(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", set.meta.Name, err)
+		}
+
+		s.metaCache[set.meta.SHA256] = md
+	}
+
+	return &stream.Image{
+		Owner:          pkg.Owner,
+		Package:        pkg.Name,
+		PackageVersion: pkg.Version,
+		CreatedAt:      pkg.CreatedAt,
+		Metadata:       *md,
+		Meta:           stream.File{Path: filePath(set.meta), SHA256: set.meta.SHA256, Size: set.meta.Size},
+		Root:           stream.File{Path: filePath(set.root), SHA256: set.root.SHA256, Size: set.root.Size},
+		Fingerprint:    fp,
+	}, nil
+}
+
+// filePath is the content addressed URL path of a file on this server.
+func filePath(f gitea.PackageFile) string {
+	return "files/" + strings.ToLower(f.SHA256) + "/" + f.Name
+}
+
+func (s *Server) fetchSmall(ctx context.Context, pkg gitea.Package, f gitea.PackageFile, limit int64) ([]byte, error) {
+	rc, err := s.cfg.Gitea.Download(ctx, pkg, f.Name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	defer func() { _ = rc.Close() }()
 
-	f, err := os.Create(dst)
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), rc)
-	if err != nil {
-		return fmt.Errorf("downloading %s: %w", src.file.Name, err)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is too large", f.Name)
 	}
 
-	err = f.Close()
-	if err != nil {
-		return err
-	}
-
-	sum := hex.EncodeToString(h.Sum(nil))
-	if sum != src.sha {
-		return fmt.Errorf("downloading %s: sha256 mismatch (got %s, expected %s, %d bytes)", src.file.Name, sum, src.sha, n)
-	}
-
-	return nil
+	return data, nil
 }
 
-// publish rebuilds the simplestreams documents from the processed images.
-func (s *Server) publish(sources []source) {
-	var images []stream.Image
-	files := map[string]bool{}
-	for _, src := range sources {
-		res := s.result(src.sha)
-		if res == nil {
-			continue
-		}
-
-		images = append(images, stream.Image{
-			Owner:          src.pkg.Owner,
-			Package:        src.pkg.Name,
-			PackageVersion: src.pkg.Version,
-			FileName:       src.file.Name,
-			CreatedAt:      src.pkg.CreatedAt,
-			URLDir:         "images/" + src.sha,
-			Result:         *res,
-		})
-
-		files[src.sha+"/"+res.Meta.Name] = true
-		if res.Root != nil {
-			files[src.sha+"/"+res.Root.Name] = true
-		}
+// parseFingerprint accepts either a bare hex digest or sha256sum output.
+func parseFingerprint(data []byte) (string, error) {
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return "", errors.New("empty fingerprint file")
 	}
 
+	fp := strings.ToLower(fields[0])
+	if !sha256Re.MatchString(fp) {
+		return "", fmt.Errorf("invalid fingerprint %q (expected 64 hex characters)", fields[0])
+	}
+
+	return fp, nil
+}
+
+func (s *Server) publish(images []stream.Image) {
+	_ = s.publishImages(images, map[string]servedFile{})
+}
+
+func (s *Server) publishImages(images []stream.Image, files map[string]servedFile) []error {
 	opts := s.cfg.StreamOptions
 	if len(s.cfg.Owners) > 1 {
 		opts.OwnerAliases = true
@@ -423,68 +386,22 @@ func (s *Server) publish(sources []source) {
 
 	indexJSON, err := json.Marshal(index)
 	if err != nil {
-		s.log.Error("Failed to encode index", "err", err)
-		return
+		return append(errs, fmt.Errorf("encoding index: %w", err))
 	}
 
 	productsJSON, err := json.Marshal(products)
 	if err != nil {
-		s.log.Error("Failed to encode products", "err", err)
-		return
+		return append(errs, fmt.Errorf("encoding products: %w", err))
 	}
 
-	s.catalog.Store(&catalog{index: indexJSON, products: productsJSON, images: len(images) - len(errs), files: files})
-}
+	s.catalog.Store(&catalog{
+		index:    indexJSON,
+		products: productsJSON,
+		images:   len(images) - len(errs),
+		files:    files,
+	})
 
-// gc removes cached images that are no longer published in Gitea.
-func (s *Server) gc(wanted map[string]bool) {
-	entries, err := os.ReadDir(imagesDir(s.cfg.CacheDir))
-	if err != nil {
-		s.log.Error("Failed to list cache", "err", err)
-		return
-	}
-
-	for _, e := range entries {
-		if wanted[e.Name()] {
-			continue
-		}
-
-		s.log.Info("Removing image no longer in Gitea", "sha256", e.Name())
-		err := os.RemoveAll(filepath.Join(imagesDir(s.cfg.CacheDir), e.Name()))
-		if err != nil {
-			s.log.Error("Failed to remove cached image", "sha256", e.Name(), "err", err)
-		}
-
-		s.mu.Lock()
-		delete(s.results, e.Name())
-		s.mu.Unlock()
-	}
-
-	s.mu.Lock()
-	for sha := range s.failed {
-		if !wanted[sha] {
-			delete(s.failed, sha)
-		}
-	}
-	s.mu.Unlock()
-}
-
-// CleanTemp removes leftovers of interrupted imports. It must only be
-// called when no sync is running.
-func (s *Server) CleanTemp() error {
-	entries, err := os.ReadDir(tmpDir(s.cfg.CacheDir))
-	if err != nil {
-		return err
-	}
-
-	for _, e := range entries {
-		err = os.RemoveAll(filepath.Join(tmpDir(s.cfg.CacheDir), e.Name()))
-		if err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return errs
 }
 
 // Handler returns the HTTP handler serving the simplestreams tree.
@@ -499,7 +416,7 @@ func (s *Server) Handler() http.Handler {
 		serveJSON(w, r, s.catalog.Load().products)
 	})
 
-	mux.HandleFunc("GET /images/{sha}/{name}", s.serveImageFile)
+	mux.HandleFunc("GET /files/{sha}/{name}", s.serveFile)
 
 	mux.HandleFunc("POST /refresh", func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.RefreshSecret != "" {
@@ -533,33 +450,37 @@ func serveJSON(w http.ResponseWriter, r *http.Request, data []byte) {
 	http.ServeContent(w, r, "", time.Time{}, strings.NewReader(string(data)))
 }
 
-func (s *Server) serveImageFile(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	sha := r.PathValue("sha")
-	name := r.PathValue("name")
-
-	if !sha256Re.MatchString(sha) || !s.catalog.Load().files[sha+"/"+name] {
+	f, ok := s.catalog.Load().files[sha]
+	if !ok || f.name != r.PathValue("name") {
 		http.NotFound(w, r)
 		return
 	}
 
-	f, err := os.Open(filepath.Join(imagesDir(s.cfg.CacheDir), sha, filepath.Base(name)))
-	if err != nil {
-		http.NotFound(w, r)
+	if s.cfg.Redirect {
+		http.Redirect(w, r, s.cfg.Gitea.DownloadURL(f.pkg, f.name), http.StatusFound)
 		return
 	}
 
-	defer func() { _ = f.Close() }()
-
-	fi, err := f.Stat()
+	rc, err := s.cfg.Gitea.Download(r.Context(), f.pkg, f.name)
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		s.log.Error("Failed to fetch file from Gitea", "file", f.name, "err", err)
+		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
+
+	defer func() { _ = rc.Close() }()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
-	// Files are content addressed and never change.
+	w.Header().Set("Content-Length", strconv.FormatInt(f.size, 10))
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeContent(w, r, name, fi.ModTime(), f)
+	w.WriteHeader(http.StatusOK)
+
+	_, err = io.Copy(w, rc)
+	if err != nil && r.Context().Err() == nil {
+		s.log.Error("Failed to proxy file", "file", f.name, "err", err)
+	}
 }
 
 type statusRecorder struct {
@@ -571,6 +492,8 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
 }
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 func logRequests(log *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

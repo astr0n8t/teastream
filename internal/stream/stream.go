@@ -1,11 +1,11 @@
 // Package stream builds simplestreams index and product documents for a set
-// of processed images using the official Incus simplestreams types.
+// of split virtual machine images using the official Incus simplestreams
+// types.
 package stream
 
 import (
 	"fmt"
-	"path"
-	"regexp"
+		"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -13,7 +13,7 @@ import (
 	"github.com/lxc/incus/v6/shared/osarch"
 	"github.com/lxc/incus/v6/shared/simplestreams"
 
-	"github.com/astr0n8t/teastream/internal/imageproc"
+	"github.com/astr0n8t/teastream/internal/metadata"
 )
 
 // Paths of the simplestreams documents, relative to the server root.
@@ -22,19 +22,25 @@ const (
 	ProductsPath = "streams/v1/images.json"
 )
 
-// Image is a processed image together with where it came from in Gitea.
+// File is a downloadable file of an image.
+type File struct {
+	// Path is relative to the server root.
+	Path   string
+	SHA256 string
+	Size   int64
+}
+
+// Image is a split virtual machine image published in Gitea.
 type Image struct {
 	Owner          string
 	Package        string
 	PackageVersion string
-	FileName       string
 	CreatedAt      time.Time
 
-	// URLDir is the directory (relative to the server root) that the
-	// image's files are served from.
-	URLDir string
-
-	Result imageproc.Result
+	Metadata    metadata.Metadata
+	Meta        File // incus.tar.xz
+	Root        File // disk-kvm.img
+	Fingerprint string
 }
 
 // Options tweaks how products are generated.
@@ -84,7 +90,7 @@ func ProductArchitecture(arch string) (string, error) {
 }
 
 func versionName(img Image) string {
-	props := img.Result.Metadata.Properties
+	props := img.Metadata.Properties
 
 	if serial := props["serial"]; serialRe.MatchString(serial) {
 		return unsafeRe.ReplaceAllString(serial, "_")
@@ -95,15 +101,15 @@ func versionName(img Image) string {
 	}
 
 	created := img.CreatedAt
-	if img.Result.Metadata.CreationDate > 0 {
-		created = time.Unix(img.Result.Metadata.CreationDate, 0)
+	if img.Metadata.CreationDate > 0 {
+		created = time.Unix(img.Metadata.CreationDate, 0)
 	}
 
 	return created.UTC().Format("20060102_1504")
 }
 
 func variantOf(img Image) string {
-	v := img.Result.Metadata.Properties["variant"]
+	v := img.Metadata.Properties["variant"]
 	if v == "" {
 		return "default"
 	}
@@ -125,18 +131,13 @@ func Build(images []Image, opts Options) (*simplestreams.Stream, *simplestreams.
 
 	groups := map[string]*productGroup{}
 	for _, img := range images {
-		arch, err := ProductArchitecture(img.Result.Metadata.Architecture)
+		arch, err := ProductArchitecture(img.Metadata.Architecture)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("%s/%s@%s/%s: %w", img.Owner, img.Package, img.PackageVersion, img.FileName, err))
+			errs = append(errs, fmt.Errorf("%s/%s@%s (%s): %w", img.Owner, img.Package, img.PackageVersion, img.Meta.Path, err))
 			continue
 		}
 
-		kind := "vm"
-		if img.Result.Type == imageproc.TypeContainer {
-			kind = "container"
-		}
-
-		id := strings.Join([]string{img.Owner, img.Package, variantOf(img), arch, kind}, ":")
+		id := strings.Join([]string{img.Owner, img.Package, variantOf(img), arch}, ":")
 		g, ok := groups[id]
 		if !ok {
 			g = &productGroup{id: id}
@@ -162,8 +163,8 @@ func Build(images []Image, opts Options) (*simplestreams.Stream, *simplestreams.
 		})
 
 		latest := g.images[0]
-		props := latest.Result.Metadata.Properties
-		arch, _ := ProductArchitecture(latest.Result.Metadata.Architecture)
+		props := latest.Metadata.Properties
+		arch, _ := ProductArchitecture(latest.Metadata.Architecture)
 		variant := variantOf(latest)
 
 		osName := props["os"]
@@ -204,7 +205,7 @@ func Build(images []Image, opts Options) (*simplestreams.Stream, *simplestreams.
 			name := versionName(img)
 			if _, exists := product.Versions[name]; exists {
 				// Two files resolve to the same serial; disambiguate.
-				name = fmt.Sprintf("%s_%s", name, img.Result.Fingerprint[:12])
+				name = fmt.Sprintf("%s_%s", name, img.Fingerprint[:12])
 			}
 
 			product.Versions[name] = productVersion(img)
@@ -238,41 +239,24 @@ func Build(images []Image, opts Options) (*simplestreams.Stream, *simplestreams.
 }
 
 func productVersion(img Image) simplestreams.ProductVersion {
-	res := img.Result
-	label := img.PackageVersion
-
-	version := simplestreams.ProductVersion{
-		Label: label,
-		Items: map[string]simplestreams.ProductVersionItem{},
+	return simplestreams.ProductVersion{
+		Label: img.PackageVersion,
+		Items: map[string]simplestreams.ProductVersionItem{
+			"incus.tar.xz": {
+				FileType:                 "incus.tar.xz",
+				Path:                     img.Meta.Path,
+				HashSha256:               img.Meta.SHA256,
+				Size:                     img.Meta.Size,
+				CombinedSha256DiskKvmImg: img.Fingerprint,
+			},
+			"disk-kvm.img": {
+				FileType:   "disk-kvm.img",
+				Path:       img.Root.Path,
+				HashSha256: img.Root.SHA256,
+				Size:       img.Root.Size,
+			},
+		},
 	}
-
-	if res.Type == imageproc.TypeContainer {
-		version.Items["incus_combined.tar.gz"] = simplestreams.ProductVersionItem{
-			FileType:   "incus_combined.tar.gz",
-			Path:       path.Join(img.URLDir, res.Meta.Name),
-			HashSha256: res.Meta.SHA256,
-			Size:       res.Meta.Size,
-		}
-
-		return version
-	}
-
-	version.Items["incus.tar.xz"] = simplestreams.ProductVersionItem{
-		FileType:                 "incus.tar.xz",
-		Path:                     path.Join(img.URLDir, res.Meta.Name),
-		HashSha256:               res.Meta.SHA256,
-		Size:                     res.Meta.Size,
-		CombinedSha256DiskKvmImg: res.Fingerprint,
-	}
-
-	version.Items["disk-kvm.img"] = simplestreams.ProductVersionItem{
-		FileType:   "disk-kvm.img",
-		Path:       path.Join(img.URLDir, res.Root.Name),
-		HashSha256: res.Root.SHA256,
-		Size:       res.Root.Size,
-	}
-
-	return version
 }
 
 func aliasesFor(img Image, variant string, opts Options) []string {
@@ -301,7 +285,7 @@ func aliasesFor(img Image, variant string, opts Options) []string {
 		add(img.Owner + "/" + img.Package)
 	}
 
-	props := img.Result.Metadata.Properties
+	props := img.Metadata.Properties
 	if opts.OSAliases && props["os"] != "" && props["release"] != "" {
 		osName := strings.ToLower(props["os"])
 		if variant == "default" {
